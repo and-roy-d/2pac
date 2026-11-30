@@ -627,7 +627,7 @@ def test_warmup_turns_heaters_off_within_one_poll_of_setpoint_and_verifies():
     cc = sim.station.cryocon
     assert cc.control_enabled.v is False
     assert cc.loop1_setpoint.v == 295.0 and cc.loop2_setpoint.v == 295.0
-    assert FT.t - t_reached <= 15 * 60 + 60, (FT.t - t_reached) / 60       # within one 15-min poll
+    assert FT.t - t_reached <= 15 * 60 + 120 + 60, (FT.t - t_reached) / 60  # one 15-min poll + 2-min confirm
     assert any("Warm-up complete" in n and "verified" in n for n in notices), notices
 
 
@@ -651,6 +651,63 @@ def test_cryocon_control_reply_parser_accepts_padding():
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
+
+
+def test_warmup_c_plateau_rule():
+    f = states.warmup_c_plateaued
+    q = [(k * 900.0, 292.8 + (0.02 if k % 2 else -0.02)) for k in range(9)]       # 2 h flat with noise
+    assert f(q)
+    assert not f([(k * 900.0, 280.0 + 0.5 * k / 4) for k in range(9)])            # still rising 0.5 K/h
+    assert not f([(k * 900.0, 280.0) for k in range(9)])                           # flat but below 285 K
+    assert not f([(k * 900.0, 292.8) for k in range(5)])                           # only 1 h of data
+
+
+def test_warmup_completes_when_ch_c_levels_off_below_setpoint():
+    """11/20-23: A and B at 295 K, Ch C flat at 292.8 K for days; the warm-up never finished. Now it does."""
+    FT, sim, w, notices = _warmup_sim()
+    sim.chA, sim.chB, sim.chC = 295.0, 295.0, 280.0
+    t0 = FT.t
+    t_flat = None
+    seen = []
+    for st, ln in w.state_runner(states.warmup_300K):
+        if not seen or seen[-1] != st.name():
+            seen.append(st.name())
+        el = FT.t - t0
+        if t_flat is None:
+            sim.chC = min(292.8, 280.0 + 3.0 * el / 3600.0)                        # warms 3 K/h, then levels off
+            if sim.chC >= 292.8:
+                t_flat = FT.t
+        if st.name() == "wait_forever" or el > 30 * 3600:
+            break
+    assert seen[-1] == "wait_forever", seen
+    assert sim.station.cryocon.control_enabled.v is False
+    dt_h = (FT.t - t_flat) / 3600.0
+    assert 1.5 <= dt_h <= 2.75, dt_h                                                # ~2 h window + one poll
+    assert any("levelled off" in n and "verified" in n for n in notices), notices
+
+
+def test_warmup_switch_off_is_debounced():
+    """A brief dip during the 2-min confirmation must not switch the heaters off; a steady condition must."""
+    FT, sim, w, notices = _warmup_sim()
+    sim.chA, sim.chB, sim.chC = 295.0, 295.0, 295.0
+    t0 = FT.t
+    dipped = restored = False
+    off_at = None
+    for st, ln in w.state_runner(states.warmup_300K):
+        el = FT.t - t0
+        if not dipped and el > 60:                    # inside the confirmation window
+            sim.chA = 293.0
+            dipped = True
+        if dipped and not restored and el > 90:
+            assert sim.station.cryocon.control_enabled.v is True, "switched off despite the dip"
+            sim.chA = 295.0
+            restored = True
+        if off_at is None and sim.station.cryocon.control_enabled.v is False:
+            off_at = el
+        if st.name() == "wait_forever" or el > 3 * 3600:
+            break
+    assert restored and off_at is not None
+    assert off_at >= 15 * 60, off_at                  # dip reset it: had to wait for the next 15-min check
 
 
 def _load_states_module(src):

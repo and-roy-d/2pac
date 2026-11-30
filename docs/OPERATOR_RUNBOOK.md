@@ -33,10 +33,13 @@ Banners, procedure errors and watchdog alerts are also sent to phone/chat if `al
 
 ## Warm-up
 **Warm Up to 300 K** closes the heat switches and heats the 60K flange (Ch A) and the charcoal (Ch B) to 295 K.
-Every 15 min it checks Ch A, Ch B and the 4K flange (Ch C); once all three are within 0.5 K of 295 K it switches
-the Cryo-con heaters off, reads back that they are off, and shows "Warm-up complete" (or an ACTION if the readback
-disagrees: turn them off on the front panel). A and B reach 295 K after ~12 h; C lags (258 K at 18 h on 11/20).
-Ch D (pot) and the FAA read ~26 K when warm (out of calibration) and are not used. Settings: `warmup_setpoint_k`, `warmup_done_tol_k`, `warmup_poll_min`.
+Every 15 min it checks: done when A and B are within 0.5 K of 295 K **and** the 4K flange (Ch C) is either within
+0.5 K too or has levelled off (above 285 K, rising < 0.1 K/h over 2 h; it settles ~292.8 K at room temperature).
+The condition must then hold for 2 min (re-checked every 10 s) before the Cryo-con heaters are switched off and
+read back as off ("Warm-up complete"; an ACTION if the readback disagrees: turn them off on the front panel).
+Stopping the warm-up early leaves the Cryo-con heating: turn it off on the front panel or let the warm-up finish.
+Ch D (pot) and the FAA read ~26 K when warm (out of calibration) and are not used. Settings: `warmup_*` in
+`DEFAULT_ADR_CONFIG`.
 
 ## FAA / pot OVERRANGE
 The FAA RuOx is calibrated only below 26 K and the He-3 pot thermometer below 26.6 K. Above that their tiles and

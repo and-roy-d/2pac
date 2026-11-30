@@ -155,6 +155,10 @@ DEFAULT_ADR_CONFIG = {
     "warmup_setpoint_k": 295.0,      # Warm-up: Cryo-con loop 1 (60K flange, Ch A) and loop 2 (charcoal, Ch B) setpoint (K)
     "warmup_done_tol_k": 0.5,        # ...heaters are switched off once Ch A, Ch B and Ch C are within this of the setpoint
     "warmup_poll_min": 15.0,         # ...checked this often (min)
+    "warmup_c_plateau_min_k": 285.0,     # Ch C (unheated 4K flange) also counts as warm once above this AND
+    "warmup_c_plateau_rate_k_h": 0.1,    # ...rising less than this (K/h)
+    "warmup_c_plateau_window_h": 2.0,    # ...over this window (it levels off ~2 K below 295 K at room temperature)
+    "warmup_off_confirm_s": 120.0,       # done condition must hold continuously this long before heaters go off
 }
 
 def get_adr_config(world=None):
@@ -1373,6 +1377,24 @@ def warmup_stage_temps(world=None):
     return tuple(out)
 
 
+def warmup_c_plateaued(c_hist, min_k=285.0, rate_k_h=0.1, window_h=2.0):
+    """
+    True if the unheated 4K flange (Ch C) has stopped warming: the last sample is above min_k and the
+    least-squares slope over the last window_h hours is below rate_k_h. Needs samples spanning >= 75 % of the
+    window (15-min polls shift by the 10-s confirmation re-checks). c_hist is a list of (unix time, K). On 2026-11-20..23 Ch C sat at 292.7-292.8 K for days.
+    """
+    pts = [(t, c) for t, c in c_hist if np.isfinite(c)]
+    if len(pts) < 5 or pts[-1][1] < min_k:
+        return False
+    t_end = pts[-1][0]
+    win = [(t, c) for t, c in pts if t >= t_end - window_h * 3600.0]
+    if len(win) < 5 or win[-1][0] - win[0][0] < 0.75 * window_h * 3600.0:
+        return False
+    t = np.array([p[0] for p in win]); c = np.array([p[1] for p in win])
+    slope_k_h = float(np.polyfit((t - t[0]) / 3600.0, c, 1)[0])
+    return slope_k_h < rate_k_h
+
+
 def cryocon_heaters_off_verified(world, attempts=3):
     """
     Read back the Cryo-con after control_enabled(False): control? must say off and both heater loops must read
@@ -1398,8 +1420,10 @@ def cryocon_heaters_off_verified(world, attempts=3):
 def warmup_300K(world: StationWorld):
     """
     Close all heat switches and heat the 60K flange (loop 1, Ch A) and the charcoal (loop 2, Ch B) to
-    warmup_setpoint_k. Every warmup_poll_min (15 min) check Ch A, Ch B and the unheated 4K flange (Ch C); once all
-    three are within warmup_done_tol_k of the setpoint, switch the Cryo-con heaters off, read back that they are off (control? and both loop heater
+    warmup_setpoint_k. Every warmup_poll_min (15 min) check Ch A, Ch B and the unheated 4K flange (Ch C). Done when
+    A and B are within warmup_done_tol_k of the setpoint and C is too, or C has levelled off (above
+    warmup_c_plateau_min_k and rising < warmup_c_plateau_rate_k_h over warmup_c_plateau_window_h). Then switch the
+    Cryo-con heaters off once that has held continuously for warmup_off_confirm_s (2 min), read back that they are off (control? and both loop heater
     readings), tell the operator, and go Idle (logging continues).
     """
     # Safety: ensure magnet is de-energized before warming up
@@ -1409,6 +1433,12 @@ def warmup_300K(world: StationWorld):
     sp = float(cfg.get("warmup_setpoint_k", 295.0))
     tol = float(cfg.get("warmup_done_tol_k", 0.5))
     poll_s = max(10.0, float(cfg.get("warmup_poll_min", 15.0)) * 60.0)
+    c_min = float(cfg.get("warmup_c_plateau_min_k", 285.0))
+    c_rate = float(cfg.get("warmup_c_plateau_rate_k_h", 0.1))
+    c_win_h = float(cfg.get("warmup_c_plateau_window_h", 2.0))
+    c_hist = []
+    confirm_s = float(cfg.get("warmup_off_confirm_s", 120.0))
+    t_cond = None
 
     world.set_phase(f"Warming cryostat to {sp:.0f} K", 1, 2)
     world.station.labjack.heatswitch_pot("CLOSED")
@@ -1426,22 +1456,42 @@ def warmup_300K(world: StationWorld):
     t_start = time.time()
     while True:
         a, b, c = warmup_stage_temps(world)
-        if all(np.isfinite(x) and x >= sp - tol for x in (a, b, c)):
-            break
+        c_hist.append((time.time(), c))
+        c_hist = c_hist[-200:]
+        ab_done = all(np.isfinite(x) and x >= sp - tol for x in (a, b))
+        c_at_sp = np.isfinite(c) and c >= sp - tol
+        c_flat = warmup_c_plateaued(c_hist, c_min, c_rate, c_win_h)
+        if ab_done and (c_at_sp or c_flat):
+            # Debounce: the condition must hold continuously for confirm_s (re-checked every 10 s) so a brief
+            # crossing of the threshold cannot end the warm-up.
+            c_reason = "at setpoint" if c_at_sp else f"levelled off (< {c_rate:g} K/h over {c_win_h:g} h)"
+            t_cond = t_cond or time.time()
+            held = time.time() - t_cond
+            if held >= confirm_s:
+                break
+            world.set_phase(f"Warm-up: A {a:.1f} K, B {b:.1f} K, C {c:.1f} K ({c_reason}); confirming for "
+                            f"{confirm_s - held:.0f} s more before switching the heaters off", 2, 2)
+            world.wait(10)
+            continue
+        if t_cond is not None:
+            print(f"[warmup] done condition dropped out after {time.time() - t_cond:.0f} s; back to 15-min checks")
+        t_cond = None
         nxt = datetime.fromtimestamp(time.time() + poll_s).strftime("%H:%M")
         world.set_phase(f"Warming to {sp:.0f} K ({(time.time() - t_start)/3600:.1f} h): A {a:.1f} K, B {b:.1f} K, "
-                        f"C {c:.1f} K; heaters off once A, B and C >= {sp - tol:.1f} K (next check {nxt})", 1, 2)
-        print(f"[warmup] check: A {a:.2f} K, B {b:.2f} K, C {c:.2f} K (need A, B, C >= {sp - tol:.2f} K)")
+                        f"C {c:.1f} K; heaters off once A, B >= {sp - tol:.1f} K and C >= {sp - tol:.1f} K or levelled off above "
+                        f"{c_min:.0f} K (next check {nxt})", 1, 2)
+        print(f"[warmup] check: A {a:.2f} K, B {b:.2f} K, C {c:.2f} K (need A, B >= {sp - tol:.2f} K; "
+              f"C >= {sp - tol:.2f} K or flat above {c_min:.0f} K)")
         world.wait(poll_s)
 
-    world.set_phase(f"Warm-up: A {a:.1f} K, B {b:.1f} K, C {c:.1f} K at setpoint; switching Cryo-con heaters off", 2, 2)
+    world.set_phase(f"Warm-up: A {a:.1f} K, B {b:.1f} K at setpoint, C {c:.1f} K {c_reason}; switching Cryo-con heaters off", 2, 2)
     world.station.cryocon.control_enabled(False)
     world.wait(5)
     ok, detail = cryocon_heaters_off_verified(world)
     print(f"[warmup] heaters off requested: {detail} ({'verified' if ok else 'NOT verified'})")
     if ok:
         notify(world, f"✅ Warm-up complete after {(time.time() - t_start)/3600:.1f} h: A {a:.1f} K, B {b:.1f} K, "
-                      f"C {c:.1f} K. Cryo-con heaters switched OFF and verified ({detail}).", key="warmup_done")
+                      f"C {c:.1f} K ({c_reason}). Cryo-con heaters switched OFF and verified ({detail}).", key="warmup_done")
         world.set_phase("Idle — warm-up done, Cryo-con heaters off", 2, 2)
     else:
         world.request_operator_action(f"🛑 Warm-up: the Cryo-con heaters were switched off but the readback does not "
